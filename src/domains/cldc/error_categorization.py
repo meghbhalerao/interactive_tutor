@@ -2,11 +2,15 @@ import random
 
 import numpy as np
 import sys
+import pickle
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 import os
+import json
+import glob
+import sys
 
 from src.domains.cldc.sterile_field import rule_to_idx
 from src.utils.utils import oh_encode_categories
@@ -30,7 +34,7 @@ class PassiveClassifierVLM(nn.Module):
         model_id="allenai/Molmo2-8B",
         trust_remote_code=True,
         dtype=torch.bfloat16,
-        device_map="auto",
+        device_map="cuda",  # pass args.device ("cuda" or "cpu") here
         video_path=None,
         prompt_path=None,
         tokenize=True,
@@ -120,7 +124,7 @@ class PassiveClassifierVLM(nn.Module):
         )
 
 
-error_types = ["mistake", "slip", "lapse"]
+error_types = ["mistake", "slip"]  # slip includes lapse (both are execution failures)
 idx_to_rule = {1: "hbt", 2: "ra", 3: "tb", 4: "oib"}
 
 
@@ -135,53 +139,69 @@ def passive_categorization(passive_clf, feat_vec, context_frames = None):
     return passive_clf(error_feat)
 
 
-def error_accuracy(
-    passive_clf, human_profile, error_report, timestamps, total_duration, batch_size=64
-):
-    """Fraction of (violation, phase, intervention) entries at `timestamps` whose
-    predicted error type (argmax) matches the human's true error type (argmax)."""
-    dataset = QueriedErrorDataset(
-        error_report, human_profile, timestamps, total_duration
-    )
-    if len(dataset) == 0:
-        return float("nan")
-    loader = DataLoader(dataset, batch_size=batch_size, shuffle=False)
-    device = next(passive_clf.parameters()).device
 
-    correct = 0
-    with torch.no_grad():
-        for feats, labels in loader:
-            pred = passive_clf(feats.to(device))
-            correct += (
-                (pred.argmax(dim=1) == labels.to(device).argmax(dim=1)).sum().item()
-            )
-    return correct / len(dataset)
-
-
-class QueriedErrorDataset(Dataset):
+class ErrorDataset(Dataset):
     """One sample per (violation, phase, intervention) entry at the given timestamps.
     Features: one-hot rule + [timestamp, phase, intervention]; label: human's true error profile.
     """
 
-    def __init__(self, error_report, human_profile, timestamps, total_duration):
+    def __init__(self, dataset_path, human_profile_types, use_pose_features  = False, use_err_duration_feat = False, use_phase_feat = False, use_intervention_feat = False, pose_history_size = 0, use_time_elapsed_feat = False, use_error_events = True):
+
+        self.dataset_path = dataset_path
+        self.human_profile_types = human_profile_types
+
+        self.use_pose_features = use_pose_features
+        self.use_err_duration_feat = use_err_duration_feat
+        self.use_phase_feat = use_phase_feat
+        self.use_intervention_feat = use_intervention_feat
+        self.pose_history_size = pose_history_size
+        self.use_time_elapsed_feat = use_time_elapsed_feat
+
         self.feats, self.labels = [], []
-        for tstamp in timestamps:
-            for violation, phase, intervention in error_report[tstamp].keys():
-                rule_idx = (
-                    rule_to_idx[violation] - 1
-                )  # rule indices are 1-based (0 = no human)
-                feat_vec = np.concatenate(
-                    [
-                        oh_encode_categories(rule_idx, len(rule_to_idx)),
-                        np.atleast_1d(tstamp) / total_duration,
-                        np.atleast_1d(phase),
-                        np.atleast_1d(intervention),
-                    ]
-                ).astype(np.float32)
-                self.feats.append(torch.as_tensor(feat_vec, dtype=torch.float32))
-                self.labels.append(
-                    torch.as_tensor(human_profile[violation], dtype=torch.float32)
-                )
+
+        for human_profile_type in self.human_profile_types:
+
+            human_profile_path = os.path.join(self.dataset_path, human_profile_type)
+            human_profile =  json.load(open(os.path.join(human_profile_path, human_profile_type + ".json"),  encoding='utf-8'))
+
+            for human_recording_dir in os.listdir(human_profile_path):
+                recording_path = os.path.join(human_profile_path, human_recording_dir)
+
+                if not os.path.isdir(recording_path):
+                    continue
+
+
+                (error_report_path,) = glob.glob(os.path.join(recording_path, "error_report_rule_only*.pkl"))
+
+                with open(error_report_path, "rb") as f:
+                    error_report = pickle.load(f)
+
+                timestamps = error_report.keys()
+
+                for tstamp in timestamps:
+                    for violation, phase, intervention in error_report[tstamp].keys():
+                        feat_vec = self.get_feat_vec(violation, phase, intervention, tstamp)
+                        self.feats.append(torch.as_tensor(feat_vec, dtype=torch.float32))
+                        self.labels.append(torch.as_tensor(human_profile[violation], dtype=torch.float32))
+
+
+    def get_feat_vec(self, violation, phase, intervention, tstamp):
+
+        rule_idx = (rule_to_idx[violation] - 1)  
+        feat_list = [oh_encode_categories(rule_idx, len(rule_to_idx))]
+        
+        if self.use_intervention_feat:
+            feat_list.append(intervention)
+        if self.use_pose_features:
+            pass
+        if self.use_phase_feat:
+            feat_list.append(phase)
+        if self.use_time_elapsed_feat:
+            feat_list.append(tstamp/self.total_duration)
+
+
+        return np.concatenate([np.atleast_1d(f) for f in feat_list])
+
 
     def __len__(self):
         return len(self.feats)
@@ -210,6 +230,7 @@ def active_categorization(
         raise ValueError(f"Query mode {query_mode} not yet implemented!")
 
     queried = set(tqueries)
+    
     other_timestamps = [t for t in error_report if t not in queried]
     optimizer = torch.optim.Adam(passive_clf.parameters(), lr=1e-3)
 
@@ -221,7 +242,7 @@ def active_categorization(
     print(f"accuracy before training: {acc_before:.3f}")
 
     # dataloader over the queried timestamps
-    dataset = QueriedErrorDataset(error_report, human_profile, tqueries, total_duration)
+    dataset = ErrorDataset(error_report, human_profile, tqueries, total_duration)
 
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=True, drop_last=False)
 
@@ -238,10 +259,10 @@ def active_categorization(
         print(f"epoch {epoch + 1}/{num_epochs} loss: {epoch_loss / len(dataset)}")
 
     # compute error prediction accuracy after training (on held-out timestamps)
-    acc_after = error_accuracy(
-        passive_clf, human_profile, error_report, other_timestamps, total_duration
-    )
+    acc_after = error_accuracy(passive_clf, human_profile, error_report, other_timestamps, total_duration)
+
     print(f"accuracy after training: {acc_after:.3f}")
+
     return acc_before, acc_after
 
 

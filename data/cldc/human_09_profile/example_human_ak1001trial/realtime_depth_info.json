@@ -1,0 +1,16 @@
+{
+  "fx": 607.8719482421875,
+  "fy": 607.6712036132812,
+  "ppx": 318.4996337890625,
+  "ppy": 237.19528198242188,
+  "width": 640,
+  "height": 480,
+  "distortion": "none (color and depth both undistorted with new_camera_matrix)",
+  "depth_scale_m_per_count": 0.0010000000474974513,
+  "colormap": "JET",
+  "colormap_range_m": [
+    0.0,
+    4.0
+  ],
+  "no_measurement": "black (0,0,0)"
+}

@@ -89,3 +89,76 @@ class Db3Reader():
     def __del__(self):
         if getattr(self, "mode", None) == 'offline_db3':
             self.db.close()
+
+
+
+"""
+    def classify_errors(self, rule_report):
+        Pass 2: classify every violation in the rule report. All frames are known here,
+        so features may use past and future frames.
+
+        # number of frames each rule has been violated so far (including the current frame)
+        counts = {rule: 0 for rule in rule_to_idx}
+
+        for i in sorted(rule_report):
+            self.error_dict[i] = {}
+            t_ms = int(i * 1000 / self.fps)
+            for (rule, task_phase, intervention) in rule_report[i]:
+                idx = rule_to_idx[rule]
+                counts[rule] += 1
+
+                time_feat = t_ms / self.dur_ms if self.args.mode == 'offline_mp4' else 0
+                feat_vec = np.concatenate([oh_encode_categories(idx - 1, len(rule_to_idx)), [time_feat, task_phase, intervention]])
+
+                if self.args.classifier_function == 'linear':
+                    out_ = self.passive_clf(torch.tensor(feat_vec.astype(np.float32), device=self.device))
+                    out_ = F.softmax(out_, dim=0).detach().cpu().numpy()
+
+                elif self.args.classifier_function == 'counts_based':
+                    feat_vec = np.append(feat_vec, counts[rule]).astype(np.float32)
+                    out_ = self.passive_clf(torch.tensor(feat_vec, device=self.device))
+                    out_ = F.softmax(out_, dim=0).detach().cpu().numpy()
+                    print(np.argmax(out_))
+
+                elif self.args.classifier_function == 'vlm':
+                    context_frames = self.get_context_frames(self.start_frame + i, before_num = self.NUM_CONTEXT_BEFORE, after_num = self.NUM_CONTEXT_AFTER)
+
+                    p = self.base_prompt.replace("<insert rule index here>", str(idx))
+                    # OpenCV frames are BGR numpy arrays; Molmo2 expects RGB PIL images
+
+                    image_list = [Image.fromarray(cv2.cvtColor(f, cv2.COLOR_BGR2RGB))
+                        for f in context_frames]
+
+                    make_montage(image_list, os.path.join(os.getcwd(), "tmp_montage.png"), (4, 3))
+                    out_ = self.passive_clf(prompt = p, image_list = image_list)
+
+                elif self.args.classifier_function == None:
+                    out_ = None
+
+                else:
+                    raise ValueError(f"Classifier function {self.args.classifier_function} not defined!")
+
+                self.error_dict[i][(rule, task_phase, intervention)] = out_
+
+        if self.args.mode == "offline_mp4":
+            with open(self.error_report_path, "wb") as f:
+                pickle.dump(self.error_dict, f)
+            print(f"Saved error report to {self.error_report_path}")
+
+        return self.error_dict
+
+        
+        # if args.classifier_function in ("linear", "counts_based"):
+        #     self.passive_clf = PassiveClassifier(
+        #         num_classes=2, feature_dim=self.feature_dim
+        #     ).to(self.device)
+
+        # elif args.classifier_function == "vlm":
+        #     with open(args.prompt_path, "r") as f:
+        #         self.base_prompt = f.read().strip()
+        #     self.passive_clf = PassiveClassifierVLM()
+        # else:
+        #     raise ValueError(f"{args.classifier_function} is not defined!")
+
+
+"""

@@ -65,7 +65,8 @@ class PoseLandmark():
 
 class MediaPipe():
 
-    def __init__(self, pose_model_path: str, hand_model_path: str, min_detection_confidence=0.5, min_tracking_confidence=0.5) -> None:
+    def __init__(self, pose_model_path: str, hand_model_path: str, min_detection_confidence=0.5, min_tracking_confidence=0.5,
+                 min_hand_detection_confidence=0.5, min_hand_presence_confidence=0.5, min_hand_tracking_confidence=0.5) -> None:
         """ Human Parameters
 
                        pose_model_path - Path to the MediaPipe Pose Landmarker .task file.
@@ -93,7 +94,10 @@ class MediaPipe():
             vision.HandLandmarkerOptions(
                 base_options=python.BaseOptions(model_asset_path=hand_model_path),
                 running_mode=vision.RunningMode.VIDEO,
-                num_hands=2))
+                num_hands=2,
+                min_hand_detection_confidence=min_hand_detection_confidence,
+                min_hand_presence_confidence=min_hand_presence_confidence,
+                min_tracking_confidence=min_hand_tracking_confidence))
 
         # Skeleton connections as (start, end) landmark index pairs
         self.pose_connections = [(c.start, c.end) for c in vision.PoseLandmarksConnections.POSE_LANDMARKS]

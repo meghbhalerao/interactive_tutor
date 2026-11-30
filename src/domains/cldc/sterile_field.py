@@ -74,8 +74,6 @@ class SterileField():
         # Flags
         self.sterile_field_found = False
         self.contaminations = np.full((5,), False)
-
-        self.error_types = ['mistake', 'slip', 'lapse']
         
         # The number each rule thresholds (index = rule index in contaminations; 0 unused), NaN if not computable. For debugging.
         self.rule_values = np.full((5,), np.nan)

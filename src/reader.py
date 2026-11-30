@@ -14,13 +14,16 @@ class Reader():
     (The old 'offline_db3' mode lives in src/deprecated.py.)
     """
 
-    def __init__(self, mode: str, path=None, color_resolution=[640, 480]) -> None:
+    def __init__(self, mode: str, path=None, color_resolution=[640, 480], start_s=None, end_s=None, warmup_s=0.0) -> None:
+        """start_s / end_s (offline_mp4 only): clip to [start_s, end_s) seconds of the recording; None = open-ended.
+        warmup_s (realtime only): seconds of frames to throw away after the camera starts, so exposure and depth can settle."""
         super().__init__()
 
         assert mode in ('realtime', 'offline_mp4'), f'Unknown Reader mode {mode!r}.'
         self.mode = mode
+        self.start_s, self.end_s = start_s, end_s
         if mode == 'realtime':
-            self._init_realsense(color_resolution)
+            self._init_realsense(color_resolution, warmup_s)
         elif mode == 'offline_mp4':
             assert path is not None, f'{mode} mode needs path.'
             self.mp4_rgb_path = os.path.join(path, 'realtime_raw.mp4')
@@ -39,7 +42,7 @@ class Reader():
                                            [0, info['fy'], info['ppy']],
                                            [0, 0, 1]])
 
-    def _init_realsense(self, color_resolution):
+    def _init_realsense(self, color_resolution, warmup_s=0.0):
         # Define the frame shape
         self.height_color, self.width_color = color_resolution
         self.height_depth, self.width_depth = 640, 480
@@ -59,6 +62,13 @@ class Reader():
         self.align = rs.align(self.align_to)
 
         self.profile = self.pipeline.start(self.config)
+
+        # Warm-up: read and discard frames so auto-exposure and the depth map can stabilize before anything is captured
+        if warmup_s > 0:
+            print(f"Warming up the RealSense camera for {warmup_s} s ...")
+            t_end = time.time() + warmup_s
+            while time.time() < t_end:
+                self.pipeline.wait_for_frames()
 
         # Depth sensor and depth scale
         self.depth_sensor = self.profile.get_device().first_depth_sensor()
@@ -182,8 +192,13 @@ class Reader():
                         f" {len(depth_maps)}."
                     )
 
-                for depth_frame in depth_maps:
-                    t_ms = int(cap.get(cv2.CAP_PROP_POS_MSEC))  # timestamp of the frame about to be read
+                start, end = self.clip_frame_range()
+                if start > 0:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, start)  # seek; depth is indexed by the same frame number
+
+                for idx in range(start, min(end, len(depth_maps))):
+                    depth_frame = depth_maps[idx]
+                    t_ms = int(cap.get(cv2.CAP_PROP_POS_MSEC))  # timestamp of the frame about to be read (original timeline)
                     ret, bgr_frame = cap.read()
                     if not ret:
                         break
@@ -205,9 +220,20 @@ class Reader():
                 depth_raw = cv2.remap(depth_raw, map_x, map_y, cv2.INTER_NEAREST)
                 yield int(time.time() * 1000), frame_bgr, depth_raw
 
+    def clip_frame_range(self):
+        """(start, end) frame indices of the clip, end exclusive, clamped to the video (offline_mp4 only)."""
+        cap = cv2.VideoCapture(self.mp4_rgb_path)
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        cap.release()
+        start = 0 if self.start_s is None else max(0, int(round(self.start_s * fps)))
+        end = total if self.end_s is None else min(total, int(round(self.end_s * fps)))
+        return start, max(start, end)
+
     def num_frames(self):
-        """Frame count of the mp4 (offline_mp4 mode only)."""
-        return int(cv2.VideoCapture(self.mp4_rgb_path).get(cv2.CAP_PROP_FRAME_COUNT))
+        """Frame count of the (clipped) mp4 (offline_mp4 mode only)."""
+        start, end = self.clip_frame_range()
+        return end - start
 
     def __del__(self):
         if getattr(self, "mode", None) == 'realtime' and hasattr(self, "profile"):

@@ -2,47 +2,41 @@ import hydra
 import cv2
 import pickle
 import numpy as np
+import wandb
 from PIL import Image
 from omegaconf import DictConfig
 import os
 import sys
 import json
 import time
+
 from src.domains.cldc.sterile_field import (
     SterileField,
     draw_rules,
     draw_sterile_field,
     rule_to_idx,
 )
+
 from src.reader import Reader
 from src.utils.mediapipe_utils import MediaPipe, colorize_depth, DEPTH_VIS_MAX
-from src.utils.utils import parse_args, set_global_seed
-from src.domains.cldc.error_categorization import (
-    PassiveClassifier,
-    PassiveClassifierVLM,
-    passive_categorization,
-    active_categorization,
-)
-import torch.nn.functional as F
-from src.utils.utils import oh_encode_categories, make_montage
-import random
-import torch
+from src.utils.rtmpose_utils import RTMW
+
+from src.utils.utils import H264Writer
+
 
 # below are some config parameters
 here = os.path.dirname(os.path.abspath(__file__))
 
 
 class CLDCEvaluator:
-    NUM_CONTEXT_BEFORE = 10  # context for the VLM = 10 frames before + violating frame + 10 after = 21
-    NUM_CONTEXT_AFTER = 10
+    NUM_CONTEXT_BEFORE = 5  # context for the VLM = 10 frames before + violating frame + 10 after = 21
+    NUM_CONTEXT_AFTER = 5
 
     def __init__(self, args):
         self.args = args
-        set_global_seed(args.seed)
 
-        self.fps = 30 if args.mode == "realtime" else 15
-        with open(args.human_profile_path) as f:
-            self.human_profile = json.load(f)
+        self.fps = 30 # if args.mode == "realtime" else 15
+
         # one folder per rule; violating frames are saved as <rule>/<frame_idx>.png
         self.out_path = os.path.join(args.save_dir, "pose.npz")
         for rule in rule_to_idx:
@@ -52,11 +46,12 @@ class CLDCEvaluator:
 
         self.idx_to_rule = {1: "hbt", 2: "ra", 3: "tb", 4: "oib"}
         os.makedirs(args.save_dir, exist_ok=True)
-        self.error_dict = {}
+        self.error_dict = {}  # pass 2: frame -> {(rule, phase, intervention): classifier output}
+        self.rule_report = {}  # pass 1: frame -> {(rule, phase, intervention): None}
 
         # the two modes differ only in where frames come from (and whether a window is shown)
         if args.mode == "realtime":
-            self.reader = Reader("realtime")
+            self.reader = Reader("realtime", warmup_s=args.camera_warmup_s)
             self.sterile_field = SterileField()
             self.sterile_field.detect_manual("realtime", "rgb", reader=self.reader)
             # save sterile field
@@ -74,25 +69,53 @@ class CLDCEvaluator:
             print(f"saved sterile field at {sterile_field_path}")
 
         elif args.mode == "offline_mp4":
-            self.reader = Reader(args.mode, path=args.save_dir)
+            self.reader = Reader(args.mode, path=args.save_dir, start_s=args.start_s, end_s=args.end_s)
+            # frame i of the clip is frame start_frame + i of the full recording (needed for the VLM context frames)
+            self.start_frame, end_frame = self.reader.clip_frame_range()
+            start_s = args.start_s if args.start_s is not None else 0
+            end_s = args.end_s if args.end_s is not None else end_frame / self.fps
+
+
+            self.error_report_path = os.path.join(
+                args.save_dir, f"error_report_s{start_s:g}_e{end_s:g}.pkl")
+            
+            # pass 1 output: only the detected rule violations, no classification
+            self.rule_report_path = os.path.join(
+                args.save_dir, f"error_report_rule_only_s{start_s:g}_e{end_s:g}.pkl"
+            )
+
+            
+            self.error_event_report_path = os.path.join(
+                args.save_dir, f"error_event_s{start_s:g}_e{end_s:g}.pkl"
+            )
+
+
             sterile_field_load_path = os.path.join(args.save_dir, "sterile_field.pkl")
             self.sterile_field = pickle.load(open(sterile_field_load_path, "rb"))
+
             print(f"loaded sterile field from {sterile_field_load_path}")
-            print(
-                f"Total number of frames in the reader is {self.reader.num_frames()}"
-            )
+            print(f"Total number of frames in the reader is {self.reader.num_frames()}")
 
         else:
             raise ValueError(f"Mode {args.mode} not implemented/defined yet!")
 
         self.frames = self.reader.frames()
 
-        self.mediapipe_obj = MediaPipe(
-            args.model_path,
-            args.hand_model_path,
-            args.min_detection_confidence,
-            args.min_tracking_confidence,
-        )
+        # both backends expose the same attributes/methods, so the rest of the code does not care which one runs
+        print(f"The pose detector being used is: {args.pose_backend}")
+
+        if args.pose_backend == "rtmw":
+            self.pose_detector = RTMW(args.rtmw_mode, args.rtmw_kpt_threshold, device=args.device)
+        else:
+            self.pose_detector = MediaPipe(
+                args.model_path,
+                args.hand_model_path,
+                args.min_detection_confidence,
+                args.min_tracking_confidence,
+                args.min_hand_detection_confidence,
+                args.min_hand_presence_confidence,
+                args.min_hand_tracking_confidence,
+            )
 
         self.viol_frames = {rule: 0 for rule in rule_to_idx}
         self.depth_frames = []
@@ -103,23 +126,10 @@ class CLDCEvaluator:
             self.dur_ms = int(self.reader.num_frames() * 1000 / self.fps)
             print(f"Total video duration is {self.dur_ms} ms")
 
-        self.feature_dim = (
-            len(rule_to_idx) + 3
-        )  # for now we are assuming the scenario of no interventions and just a single phase in the task
-
         # the whole raw video is decoded once (lazily) and sliced for every violation's context frames (VLM only)
         self.video_frames = None
 
-        if args.classifier_function == "linear":
-            self.passive_clf = PassiveClassifier(
-                num_classes=3, feature_dim=self.feature_dim
-            )
-        elif args.classifier_function == "vlm":
-            with open(args.prompt_path, "r") as f:
-                self.base_prompt = f.read().strip()
-            self.passive_clf = PassiveClassifierVLM()
-        else:
-            raise ValueError(f"{args.classifier_function} is not defined!")
+        self.device = args.device
 
     def load_video_frames(self):
         """Decode the untouched recording (realtime_raw.mp4) into a list of BGR frames, once."""
@@ -152,13 +162,18 @@ class CLDCEvaluator:
         return self.video_frames[start:end]
 
 
+    def eval_cldc_loop(self):
+        """Pass 1: run pose estimation + rule checks on every frame and record only which rules are violated.
 
-    def eval_cldc(self):
+        Returns the rule report: frame -> {(rule, phase, intervention): None}. Frames with a human but no
+        violation map to {}; frames without a human are left out.
+        """
 
         num_detected = 0
         writer = None
         raw_writer = None
         depth_writer = None
+
 
         if self.args.eval_phase == "passive":
             print("doing passive evaluation")
@@ -189,29 +204,25 @@ class CLDCEvaluator:
                     )
                 # frame size from the reader (swapped, see above); the raw and depth videos share size and fps, so frame i of both is the same instant and pixel
                 w, h = self.reader.height_color, self.reader.width_color
-                raw_writer = cv2.VideoWriter(
+                raw_writer = H264Writer(
                     os.path.join(self.args.save_dir, "realtime_raw.mp4"),
-                    cv2.VideoWriter_fourcc(*"mp4v"),
                     self.fps,
                     (w, h),
                 )
-                depth_writer = cv2.VideoWriter(
+                depth_writer = H264Writer(
                     os.path.join(self.args.save_dir, "realtime_depth.mp4"),
-                    cv2.VideoWriter_fourcc(*"mp4v"),
                     self.fps,
                     (w, h),
                 )
             try:
                 for i, (_, frame_bgr, depth_raw) in enumerate(self.frames):
-                    print(f"Processing frame {i}")
-                    if (
-                        self.args.mode != "realtime"
-                    ):  # realtime already got w, h from the reader above
+                    if i% 500 == 0:
+                        print(f"Processing frame {i}")
+                    if self.args.mode != "realtime":  
                         h, w = frame_bgr.shape[:2]
                     t_ms = int(i * 1000 / self.fps)
-
-                    self.mediapipe_obj.estimate_pose(frame_bgr, depth_raw, self.reader, t_ms)
-                    self.mediapipe_obj.estimate_hands(frame_bgr, depth_raw, self.reader, t_ms)
+                    self.pose_detector.estimate_pose(frame_bgr, depth_raw, self.reader, t_ms)
+                    self.pose_detector.estimate_hands(frame_bgr, depth_raw, self.reader, t_ms)
 
                     if self.args.save_pose:
                         self.ts.append(t_ms)
@@ -219,10 +230,11 @@ class CLDCEvaluator:
                             np.array(
                                 [
                                     np.full(3, np.nan) if p is None else p.unpack()
-                                    for p in self.mediapipe_obj.pose_keypoints_camera_coordinates
+                                    for p in self.pose_detector.pose_keypoints_camera_coordinates
                                 ]
                             )
                         )
+
 
                     if (
                         self.args.mode == "realtime"
@@ -239,67 +251,35 @@ class CLDCEvaluator:
                     intervention = 0
                     task_phase = 0
 
-                    contaminations = self.sterile_field.is_contaminated(self.mediapipe_obj)
+                    contaminations = self.sterile_field.is_contaminated(self.pose_detector)
 
                     if not contaminations[0]:  # index 0 = no human found
                         num_detected += 1
+
+                        self.rule_report[i] = {}
                         for rule, idx in rule_to_idx.items():
-                            if contaminations[idx]:
+                            if contaminations[idx]: # if a violation is detected
                                 self.viol_frames[rule] += 1
                                 violated.append(rule)
+                                # only record the violation here; classification happens in classify_errors (pass 2)
+                                self.rule_report[i][(rule, task_phase, intervention)] = None
 
-                        self.error_dict[i] = {}
-
-                        for rule, idx in rule_to_idx.items():
-                            if contaminations[idx]:
-                                feat_vec = np.concatenate(
-                                    [
-                                        oh_encode_categories(idx - 1, len(rule_to_idx)),
-                                        [t_ms / self.dur_ms if self.args.mode == "offline_mp4" else 0, 0, 0],
-                                    ]
-                                ).astype(np.float32)
-
-                                if self.args.classifier_function == "linear":
-                                    context_frames = None
-                                elif self.args.classifier_function == "vlm":
-                                    # 21 frames: 10 before, the violating frame itself, 10 after
-                                    context_frames = self.get_context_frames(i, before_num = self.NUM_CONTEXT_BEFORE, after_num = self.NUM_CONTEXT_AFTER)
-
-                                if self.args.classifier_function == 'linear':
-                                    out_ = self.passive_clf(feat_vec)
-                                    self.error_dict[i][(rule, task_phase, intervention)] = (
-                                        F.softmax(out_, dim=0))
-                            
-                                elif self.args.classifier_function == 'vlm':
-                                    p = self.base_prompt.replace("<insert rule index here>", str(idx))                                    
-                                    # OpenCV frames are BGR numpy arrays; Molmo2 expects RGB PIL images
-                                    image_list = [
-                                        Image.fromarray(cv2.cvtColor(f, cv2.COLOR_BGR2RGB))
-                                        for f in context_frames
-                                    ]
-
-                                    # Debug: 7 x 3 montage (7 columns, 3 rows) of the context frames
-                                    make_montage(image_list, os.path.join(os.getcwd(), "tmp_montage.png"), (3, 7))
-
-                                    out_ = self.passive_clf(prompt = p, image_list = image_list)
-                                    print(out_)
-                                    sys.exit()
-                                    self.error_dict[i][(rule, task_phase, intervention)] = self.out_path   
 
                     for rule in violated:
-                        cv2.imwrite(
-                            os.path.join(self.args.save_dir, rule, f"{i}.png"), frame_bgr
-                        )
+                        cv2.imwrite(os.path.join(self.args.save_dir, rule, f"{i}.png"), frame_bgr)
+
+
                     if self.args.notification == "verbose":
-                        self.mediapipe_obj.draw_skeleton(frame_bgr)
+                        self.pose_detector.draw_skeleton(frame_bgr)
                         draw_rules(frame_bgr, self.sterile_field)
                     if self.args.mode == "realtime":
                         draw_sterile_field(frame_bgr, self.sterile_field, self.reader)
 
                     if writer is None:
-                        writer = cv2.VideoWriter(
-                            self.video_path, cv2.VideoWriter_fourcc(*"mp4v"), self.fps, (w, h)
+                        writer = H264Writer(
+                            self.video_path, self.fps, (w, h)
                         )
+                        
                     writer.write(frame_bgr)
 
                     if self.args.mode == "realtime":
@@ -312,7 +292,11 @@ class CLDCEvaluator:
                     print(f"Frames with human detected: {num_detected}")
                     print(f"Number of frames violated for each rule is {self.viol_frames}")
                     print(f"Scores are {scores}")
-                self.mediapipe_obj.close()
+                self.pose_detector.close()
+                if self.args.mode == "offline_mp4":
+                    with open(self.rule_report_path, "wb") as f:
+                        pickle.dump(self.rule_report, f)
+                    print(f"Saved rule-only error report to {self.rule_report_path}")
                 if writer is not None:
                     writer.release()
                     print(f"Saved video to {self.video_path}")
@@ -320,6 +304,11 @@ class CLDCEvaluator:
                     raw_writer.release()
                 if depth_writer is not None:
                     depth_writer.release()
+                if self.args.mode == "realtime" and self.depth_frames:
+                    # raw Z16 depth counts (T, H, W), frame i matches frame i of realtime_raw.mp4; read by offline_mp4
+                    depth_path = os.path.join(self.args.save_dir, "depth_vals.npy")
+                    np.save(depth_path, np.stack(self.depth_frames))
+                    print(f"Saved depth to {depth_path}")
                 if self.args.save_pose and self.ts:
                     np.savez(
                         self.out_path,
@@ -328,6 +317,48 @@ class CLDCEvaluator:
                     )  # (T, 33, 3): X, Y, Z in meters
                     print(f"Saved pose to {self.out_path}")
 
+        return self.rule_report
 
-if __name__ == "__main__":
-    CLDCEvaluator(parse_args()).eval_cldc()
+
+    def error_events(self, error_data):
+        if isinstance(error_data, (str, os.PathLike)):
+            if not str(error_data).endswith((".pkl", ".pickle")):
+                raise ValueError(f"error_data path must be a pickle file (.pkl/.pickle), got {error_data}")
+            with open(error_data, "rb") as f:
+                error_data = pickle.load(f)
+
+        num_timestamps = len(error_data)
+        print(f"number of timestamps is {num_timestamps}")
+
+        viol_tstamp_dict = {key: np.zeros(num_timestamps) for key, val in rule_to_idx.items()}
+
+        for tstamp, v in error_data.items():
+            if v:
+                for k1, _ in v.items():
+                    viol = k1[0]
+                    viol_tstamp_dict[viol][tstamp]  = 1
+
+        viol_chunks = {key: [] for key, val in rule_to_idx.items()}
+        
+        for k, v in viol_tstamp_dict.items():
+            # pad with 0 on both sides so every block has a rising and a falling edge
+            edges = np.diff(np.concatenate([[0], v, [0]]))
+            starts = np.where(edges == 1)[0]
+            ends = np.where(edges == -1)[0] - 1  # inclusive end index
+            for s, e in zip(starts, ends):
+                viol_chunks[k].append({"start": int(s), "end": int(e), "tstamp": int((s + e) // 2)})
+
+        error_event_dict = {}
+        for k, v in viol_chunks.items():
+            for event in v:
+                if event['tstamp'] not in error_event_dict:
+                    error_event_dict[event['tstamp']] = [k]
+                else:
+                    error_event_dict[event['tstamp']].append(k)
+
+        return error_event_dict
+
+    def eval_cldc(self):
+        self.eval_cldc_loop()
+        error_event_dict = self.error_events(self.rule_report)
+        print(error_event_dict)
