@@ -22,6 +22,15 @@ env/
 # Outputs
 results/
 
+# Large data
+*.npy
+*.npz
+*.pkl
+*.mp4
+
+# Experiment logs
+wandb/
+
 # Env / secrets
 .env
 .env.*
