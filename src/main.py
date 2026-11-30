@@ -10,14 +10,16 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import ConcatDataset, DataLoader
 
+import hydra
+from omegaconf import DictConfig
+
 from src.trainer import Trainer
-from src.utils.utils import parse_args
 from src.utils.utils import set_global_seed
 
 
-def main():
+@hydra.main(config_path="conf", config_name="config", version_base=None)
+def main(args: DictConfig):
     wandb.init()
-    args = parse_args()
     set_global_seed(args.seed)
 
     assert args.domain in ['cldc'], f"domain {args.domain} not supported yet!"

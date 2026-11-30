@@ -356,9 +356,11 @@ class CLDCEvaluator:
                 else:
                     error_event_dict[event['tstamp']].append(k)
 
+        with open(self.error_event_report_path, "wb") as f:
+            pickle.dump(error_event_dict, f)
+        print(f"Saved the error event dict at path {self.error_event_report_path}")
         return error_event_dict
 
     def eval_cldc(self):
         self.eval_cldc_loop()
-        error_event_dict = self.error_events(self.rule_report)
-        print(error_event_dict)
+        self.error_events(self.rule_report)

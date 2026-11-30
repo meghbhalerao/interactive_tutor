@@ -1,0 +1,80 @@
+defaults:
+  - _self_
+  - override hydra/job_logging: disabled
+  - override hydra/hydra_logging: disabled
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+
+# choices: cldc
+domain: cldc
+# 'verbose' draws the skeletal tracks and rule violations on the display; 'silent' shows the live feed without them
+# choices: verbose, silent
+notification: verbose
+# 'train' skips detection/classification and only trains on error_report_path_train + dataset_dir
+# choices: realtime, offline_mp4, train
+mode: realtime
+
+# needed by realtime / offline_mp4, not by train
+save_dir: null
+human_profile_path: null
+# choices: passive, active, tutor
+eval_phase: null
+# train: folder with the student profiles (human_*_profile/human_*_profile.json); null = data/<domain>
+dataset_dir: null
+model_path: /home/mb230/projects/adaptive_skill/assets/mediapipe_models/pose_landmarker.task
+hand_model_path: /home/mb230/projects/adaptive_skill/assets/mediapipe_models/hand_landmarker.task
+# error report that train() loads (frame -> {(rule, phase, intervention): ...})
+error_report_path_train: null
+# offline_mp4 only: process just the clip [start_s, end_s) of the recording, in seconds (null = open-ended)
+start_s: null
+end_s: null
+active_query_mode: random
+active_num_queries: 5
+active_num_epochs: 10
+# choices: linear, counts_based, vlm
+classifier_function: linear
+# treat a run of consecutive error frames as one single error event
+use_error_events: false
+# number of past pose frames used as features (0 = none)
+pose_history_size: 0
+# text file holding the prompt for the VLM classifier (only used with classifier_function=vlm)
+prompt_path: null
+# train(): fraction of student profiles (data/<domain>/human_*_profile/human_*_profile.json) used for training / testing
+train_frac: 0.75
+test_frac: 0.25
+num_epochs: 100
+lr: 1.0e-2
+batch_size: 64
+seed: 0
+min_detection_confidence: 0.5
+min_tracking_confidence: 0.5
+# choices: cuda, cpu
+device: cuda
+# choices: mediapipe, rtmw
+pose_backend: rtmw
+# choices: performance, balanced, lightweight
+rtmw_mode: balanced
+rtmw_kpt_threshold: 0.3
+# hand model only; lower these if gloved hands are not detected
+min_hand_detection_confidence: 0.5
+min_hand_presence_confidence: 0.5
+min_hand_tracking_confidence: 0.5
+# realtime only: seconds to wait after the RealSense starts, so exposure and depth stabilize before capture
+camera_warmup_s: 0.0
+# also save per-frame landmarks to pose.npz
+save_pose: false
+train_acc_compute_freq: 20
+test_acc_compute_freq: 20
+test_loss_compute_freq: 20
+
+# ErrorDataset features (all off by default; the one-hot rule is always used)
+# access: args.feature_params.use_pose_features
+feature_params:
+  use_pose_features: false
+  use_err_duration_feat: false
+  use_phase_feat: false
+  use_intervention_feat: false
+  use_time_elapsed_feat: false

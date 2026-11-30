@@ -36,21 +36,22 @@ class Trainer:
         print(f"the set of test humans is {test_humans}")
 
 
-        feature_kwargs = dict(
-            use_pose_features=self.args.use_pose_features,
-            use_err_duration_feat=self.args.use_err_duration_feat,
-            use_phase_feat=self.args.use_phase_feat,
-            use_intervention_feat=self.args.use_intervention_feat,
+        train_set = ErrorDataset(
+            dataset_path,
+            train_humans,
+            feature_params=self.args.feature_params,
             pose_history_size=self.args.pose_history_size,
-            use_time_elapsed_feat=self.args.use_time_elapsed_feat,
             use_error_events=self.args.use_error_events,
         )
-
-
-        train_set = ErrorDataset(dataset_path, train_humans, **feature_kwargs)
         train_loader = DataLoader(train_set, batch_size=self.args.batch_size, shuffle=True)
 
-        test_set = ErrorDataset(dataset_path, test_humans, **feature_kwargs)
+        test_set = ErrorDataset(
+            dataset_path,
+            test_humans,
+            feature_params=self.args.feature_params,
+            pose_history_size=self.args.pose_history_size,
+            use_error_events=self.args.use_error_events,
+        )
         test_loader = DataLoader(test_set, batch_size=self.args.batch_size, shuffle=True)
 
 

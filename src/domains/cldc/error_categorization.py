@@ -12,6 +12,11 @@ import json
 import glob
 import sys
 
+
+import torch
+from transformers import AutoImageProcessor, AutoModel
+from transformers.image_utils import load_image
+
 from src.domains.cldc.sterile_field import rule_to_idx
 from src.utils.utils import oh_encode_categories
 
@@ -145,19 +150,30 @@ class ErrorDataset(Dataset):
     Features: one-hot rule + [timestamp, phase, intervention]; label: human's true error profile.
     """
 
-    def __init__(self, dataset_path, human_profile_types, use_pose_features  = False, use_err_duration_feat = False, use_phase_feat = False, use_intervention_feat = False, pose_history_size = 0, use_time_elapsed_feat = False, use_error_events = True):
+    def __init__(self, dataset_path, human_profile_types, feature_params, pose_history_size = 0, use_error_events = True, device = 'cuda'):
+
 
         self.dataset_path = dataset_path
         self.human_profile_types = human_profile_types
 
-        self.use_pose_features = use_pose_features
-        self.use_err_duration_feat = use_err_duration_feat
-        self.use_phase_feat = use_phase_feat
-        self.use_intervention_feat = use_intervention_feat
+        self.use_pose_features = feature_params.use_pose_features
+        self.use_err_duration_feat = feature_params.use_err_duration_feat
+        self.use_phase_feat = feature_params.use_phase_feat
+        self.use_intervention_feat = feature_params.use_intervention_feat
         self.pose_history_size = pose_history_size
-        self.use_time_elapsed_feat = use_time_elapsed_feat
+        self.use_time_elapsed_feat = feature_params.use_time_elapsed_feat
 
         self.feats, self.labels = [], []
+
+
+        self.pretrained_model_name = "facebook/dinov3-vit7b16-pretrain-lvd1689m"
+
+        self.processor = AutoImageProcessor.from_pretrained(self.pretrained_model_name)
+        self.image_feat_extractor = AutoModel.from_pretrained(self.pretrained_model_name, device_map=device)
+
+        if use_error_events:
+            print("note: using error events, rather than every error frame for training the error classification model!")
+
 
         for human_profile_type in self.human_profile_types:
 
@@ -170,8 +186,10 @@ class ErrorDataset(Dataset):
                 if not os.path.isdir(recording_path):
                     continue
 
-
-                (error_report_path,) = glob.glob(os.path.join(recording_path, "error_report_rule_only*.pkl"))
+                if use_error_events:
+                    (error_report_path,) = glob.glob(os.path.join(recording_path, "error_report_rule_only*.pkl"))
+                else:
+                    (error_report_path,) = glob.glob(os.path.join(recording_path, "error_event*.pkl"))
 
                 with open(error_report_path, "rb") as f:
                     error_report = pickle.load(f)
@@ -198,6 +216,15 @@ class ErrorDataset(Dataset):
             feat_list.append(phase)
         if self.use_time_elapsed_feat:
             feat_list.append(tstamp/self.total_duration)
+
+        
+        inputs = processor(images=image, return_tensors="pt").to(model.device)
+        with torch.inference_mode():
+            outputs = model(**inputs)
+
+        pooled_output = outputs.pooler_output
+        print("Pooled output shape:", pooled_output.shape)
+
 
 
         return np.concatenate([np.atleast_1d(f) for f in feat_list])
