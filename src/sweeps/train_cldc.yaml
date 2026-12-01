@@ -1,0 +1,45 @@
+# Run from the repo root (interactive_tutor/), because the command uses `python -m src.main`:
+#   wandb sweep src/sweeps/train_cldc.yaml --project <project>
+#   wandb agent <entity>/<project>/<sweep_id>
+# Grid size: 2 (img feat) x 2 (rule feat) x 2 (error events) x 10 (seeds) = 80 runs
+program: main
+name: train_cldc
+method: grid
+
+command:
+  - ${env}
+  - python
+  - -m
+  - src.main
+  - ${args_no_hyphens}   # hydra style: key=value
+
+parameters:
+  # fixed values
+  domain:
+    value: cldc
+  mode:
+    value: train
+  train_frac:
+    value: 0.75
+  test_frac:
+    value: 0.25
+  num_epochs:
+    values: [250, 500, 1000]
+  lr:
+    value: [1e-4, 1e-3]
+  dataset_dir:
+    value: /home/mb230/projects/interactive_tutor/data/cldc
+  device:
+    value: cuda
+
+  # swept values
+  feature_params.pretrained_img_feat_name:
+    values:
+      - facebook/dinov3-vits16-pretrain-lvd1689m
+      - facebook/dinov2-base
+  feature_params.use_rule_features:
+    values: [true, false]
+  use_error_events:
+    values: [true, false]
+  seed:
+    values: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]

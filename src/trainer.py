@@ -6,10 +6,8 @@ import torch.nn as nn
 from torch.utils.data import DataLoader
 from sklearn.model_selection import train_test_split
 import sys
-from src.domains.cldc.error_categorization import (
-    PassiveClassifier,
-    ErrorDataset,
-)
+from src.domains.cldc.error_categorization import ErrorDataset
+from src.models.classifier import PassiveClassifier
 
 class Trainer:
     def __init__(self, args):

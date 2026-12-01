@@ -16,117 +16,13 @@ import sys
 import torch
 from transformers import AutoImageProcessor, AutoModel
 from transformers.image_utils import load_image
+from torchcodec.decoders import VideoDecoder
 
 from src.domains.cldc.sterile_field import rule_to_idx
+from src.models.classifier import PassiveClassifier, PassiveClassifierVLM
 from src.utils.utils import oh_encode_categories
 
-from transformers import AutoProcessor, AutoModelForImageTextToText
 import torch
-
-
-class PassiveClassifier(nn.Module):
-    def __init__(self, num_classes: int, feature_dim: int):
-        super().__init__()
-        self.linear = nn.Linear(feature_dim, num_classes, bias=False)
-
-    def forward(self, features: torch.Tensor):
-        return self.linear(features)
-
-
-class PassiveClassifierVLM(nn.Module):
-    def __init__(
-        self,
-        model_id="allenai/Molmo2-8B",
-        trust_remote_code=True,
-        dtype=torch.bfloat16,
-        device_map="cuda",  # pass args.device ("cuda" or "cpu") here
-        video_path=None,
-        prompt_path=None,
-        tokenize=True,
-        add_generation_prompt=True,
-        return_tensors="pt",
-        return_dict=True,
-        max_new_tokens=2048,
-    ):
-        super().__init__()
-
-        # assert video_path is not None, "Video path must not be None!"
-        # assert os.path.exists(video_path), f"Video path must exist, path {video_path} is not found!"
-
-        self.model_id = model_id
-        self.video_path = video_path
-        self.prompt_path = prompt_path
-        self.prompt = None
-
-
-        if prompt_path is not None:
-            assert os.path.exists(
-                prompt_path
-            ), f"Prompt path must exist, path {prompt_path} is not found!"
-            with open(prompt_path, "r") as f:
-                self.prompt = f.read().strip()
-        self.max_new_tokens = max_new_tokens
-
-        self.template_kwargs = dict(
-            tokenize=tokenize,
-            add_generation_prompt=add_generation_prompt,
-            return_tensors=return_tensors,
-            return_dict=return_dict,
-        )
-
-        # load the processor
-        self.processor = AutoProcessor.from_pretrained(
-            self.model_id,
-            trust_remote_code=trust_remote_code,
-            dtype=dtype,
-            device_map=device_map,
-        )
-
-        # load the model
-        self.model = AutoModelForImageTextToText.from_pretrained(
-            self.model_id,
-            trust_remote_code=trust_remote_code,
-            dtype=dtype,
-            device_map=device_map,
-        )
-
-
-    def forward(self, prompt: str = None, video_path: str = None, image_list: list = None):
-        # priority: explicit prompt > prompt loaded from prompt_path > default
-
-        if prompt is None:
-            prompt = (
-                self.prompt
-                if self.prompt is not None
-                else ""
-            )
-
-        video_path = video_path if video_path is not None else self.video_path
-
-        # build the content: text, then optional images, then optional video.
-        # each image can be a file path, URL, or PIL.Image
-        content = [dict(type="text", text=prompt)]
-        for img in image_list or []:
-            content.append(dict(type="image", image=img))
-        if video_path is not None:
-            content.append(dict(type="video", video=video_path))
-
-        messages = [{"role": "user", "content": content}]
-
-        inputs = self.processor.apply_chat_template(messages, **self.template_kwargs)
-        inputs = {k: v.to(self.model.device) for k, v in inputs.items()}
-
-        # generate output
-        with torch.inference_mode():
-            generated_ids = self.model.generate(
-                **inputs, max_new_tokens=self.max_new_tokens
-            )
-
-        # only get generated tokens; decode them to text
-        generated_tokens = generated_ids[0, inputs["input_ids"].size(1) :]
-        return self.processor.tokenizer.decode(
-            generated_tokens, skip_special_tokens=True
-        )
 
 
 error_types = ["mistake", "slip"]  # slip includes lapse (both are execution failures)
@@ -150,12 +46,13 @@ class ErrorDataset(Dataset):
     Features: one-hot rule + [timestamp, phase, intervention]; label: human's true error profile.
     """
 
-    def __init__(self, dataset_path, human_profile_types, feature_params, pose_history_size = 0, use_error_events = True, device = 'cuda'):
+    def __init__(self, dataset_path, human_profile_types, feature_params, pose_history_size = 0, use_error_events = True, device = 'cuda', extract_img_batch_size = 32):
 
 
         self.dataset_path = dataset_path
         self.human_profile_types = human_profile_types
 
+        self.use_rule_features = feature_params.use_rule_features
         self.use_pose_features = feature_params.use_pose_features
         self.use_err_duration_feat = feature_params.use_err_duration_feat
         self.use_phase_feat = feature_params.use_phase_feat
@@ -165,48 +62,103 @@ class ErrorDataset(Dataset):
 
         self.feats, self.labels = [], []
 
+        self.pretrained_model_name = feature_params.pretrained_img_feat_name
+        self.extract_img_batch_size = extract_img_batch_size
 
-        self.pretrained_model_name = "facebook/dinov3-vit7b16-pretrain-lvd1689m"
-
-        self.processor = AutoImageProcessor.from_pretrained(self.pretrained_model_name)
-        self.image_feat_extractor = AutoModel.from_pretrained(self.pretrained_model_name, device_map=device)
+        if feature_params.pretrained_img_feat_name is not None:
+            self.processor = AutoImageProcessor.from_pretrained(self.pretrained_model_name)
+            self.image_feat_extractor = AutoModel.from_pretrained(self.pretrained_model_name, device_map=device)
 
         if use_error_events:
             print("note: using error events, rather than every error frame for training the error classification model!")
 
 
         for human_profile_type in self.human_profile_types:
-
             human_profile_path = os.path.join(self.dataset_path, human_profile_type)
             human_profile =  json.load(open(os.path.join(human_profile_path, human_profile_type + ".json"),  encoding='utf-8'))
 
             for human_recording_dir in os.listdir(human_profile_path):
                 recording_path = os.path.join(human_profile_path, human_recording_dir)
+                recording_video_path = os.path.join(recording_path, 'realtime_raw.mp4')
+
 
                 if not os.path.isdir(recording_path):
                     continue
 
                 if use_error_events:
-                    (error_report_path,) = glob.glob(os.path.join(recording_path, "error_report_rule_only*.pkl"))
-                else:
                     (error_report_path,) = glob.glob(os.path.join(recording_path, "error_event*.pkl"))
+                    with open(error_report_path, "rb") as f:
+                        error_report = pickle.load(f)
+                    # modify this to match the data structure of the error report path - this is a stopgap measure, we can think how to handle this later - TODO - later for me
+                    x = {}
+                    for k, v in error_report.items():
+                        if k not in x:
+                            x[k] = {}
+                        for y in v:
+                            x[k][(y, 0, 0)] = None
+                    error_report = x
+                else:
+                    (error_report_path,) = glob.glob(os.path.join(recording_path, "error_report_rule_only*.pkl"))
 
-                with open(error_report_path, "rb") as f:
-                    error_report = pickle.load(f)
+                    with open(error_report_path, "rb") as f:
+                        error_report = pickle.load(f)
 
-                timestamps = error_report.keys()
+
+                timestamps = sorted(error_report.keys())
+     
+                # open the video once and decode all needed frames in one batch
+                if feature_params.pretrained_img_feat_name is not None:
+                    decoder = VideoDecoder(recording_video_path)
+                    self.total_duration = decoder.metadata.num_frames
+                    
+                    feat_save_path = os.path.join(recording_path, feature_params.pretrained_img_feat_name.replace('/', '_') + ".pickle")
+                    if os.path.exists(feat_save_path):
+                        print(f"loading {feature_params.pretrained_img_feat_name} features from {feat_save_path}")
+                        with open(feat_save_path, "rb") as f:
+                            img_feats = pickle.load(f)
+
+                    else:
+                        print(f"extracting frame features using {self.pretrained_model_name}")
+                        img_feats = self.get_img_feats(decoder, timestamps)
+                        print(f"saving {feature_params.pretrained_img_feat_name} to {feat_save_path}")
+                        with open(feat_save_path, "wb") as f:
+                            pickle.dump(img_feats, f)
+                
+                else:
+                    img_feats = None
 
                 for tstamp in timestamps:
                     for violation, phase, intervention in error_report[tstamp].keys():
-                        feat_vec = self.get_feat_vec(violation, phase, intervention, tstamp)
+                        if img_feats is not None:
+                            feat_vec = self.get_feat_vec(violation, phase, intervention, tstamp, img_feats[tstamp])
+                        else:
+                            feat_vec = self.get_feat_vec(violation, phase, intervention, tstamp)
+
                         self.feats.append(torch.as_tensor(feat_vec, dtype=torch.float32))
                         self.labels.append(torch.as_tensor(human_profile[violation], dtype=torch.float32))
 
 
-    def get_feat_vec(self, violation, phase, intervention, tstamp):
+    def get_img_feats(self, decoder, frame_indices):
+        """Decode the frames at frame_indices and return {frame_idx: pooled image feature (np array)}."""
+        img_feats = {}
+        for start in range(0, len(frame_indices), self.extract_img_batch_size):
+            batch_indices = [int(t) for t in frame_indices[start:start + self.extract_img_batch_size]]
+            frames = decoder.get_frames_at(indices=batch_indices).data  # (N, C, H, W) uint8
+            inputs = self.processor(images=list(frames), return_tensors="pt").to(self.image_feat_extractor.device)
+            with torch.inference_mode():
+                outputs = self.image_feat_extractor(**inputs)
+            pooled = outputs.pooler_output.float().cpu().numpy()  # (N, D)
+            for idx, feat in zip(frame_indices[start:start + self.extract_img_batch_size], pooled):
+                img_feats[idx] = feat
+        return img_feats
+
+
+    def get_feat_vec(self, violation, phase, intervention, tstamp, img_feat = None):
 
         rule_idx = (rule_to_idx[violation] - 1)  
-        feat_list = [oh_encode_categories(rule_idx, len(rule_to_idx))]
+        feat_list = []
+        if self.use_rule_features:
+            feat_list.append(oh_encode_categories(rule_idx, len(rule_to_idx)))
         
         if self.use_intervention_feat:
             feat_list.append(intervention)
@@ -217,15 +169,8 @@ class ErrorDataset(Dataset):
         if self.use_time_elapsed_feat:
             feat_list.append(tstamp/self.total_duration)
 
-        
-        inputs = processor(images=image, return_tensors="pt").to(model.device)
-        with torch.inference_mode():
-            outputs = model(**inputs)
-
-        pooled_output = outputs.pooler_output
-        print("Pooled output shape:", pooled_output.shape)
-
-
+        if img_feat is not None:
+            feat_list.append(img_feat)
 
         return np.concatenate([np.atleast_1d(f) for f in feat_list])
 
